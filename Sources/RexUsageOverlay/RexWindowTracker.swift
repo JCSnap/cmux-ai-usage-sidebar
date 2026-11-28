@@ -186,17 +186,18 @@ final class RexWindowTracker {
         let overlayCGY: CGFloat = cgRect.maxY - Self.bottomToolbarInset - targetHeight
         let overlayCGRect = CGRect(x: overlayCGX, y: overlayCGY, width: overlayWidth, height: targetHeight)
 
-        // 5. Hide if another app's window is above Rex and overlaps our sidebar area.
+        // 5. Hide if another app's ordinary window is above Rex and overlaps our sidebar area.
         let myPID = ProcessInfo.processInfo.processIdentifier
         for idx in 0..<rexIdx {
-            let info = windowList[idx]
-            guard let pid = info[kCGWindowOwnerPID as String] as? pid_t else { continue }
-            if pid == myPID || pid == rexPID { continue }
-            guard let layer = info[kCGWindowLayer as String] as? Int, layer >= 0, layer < 25 else { continue }
-            guard let alpha = info[kCGWindowAlpha as String] as? Double, alpha > 0.05 else { continue }
-            guard let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
-                  let otherRect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else { continue }
-            if otherRect.intersects(overlayCGRect) {
+            let occluded = OverlayOcclusion.occludes(
+                windowList[idx],
+                overlayRect: overlayCGRect,
+                ignoredPIDs: [myPID, rexPID],
+                isRegularApp: { pid in
+                    NSRunningApplication(processIdentifier: pid)?.activationPolicy == .regular
+                }
+            )
+            if occluded {
                 return RexSidebarPlacement(frame: .zero, visible: false)
             }
         }
@@ -232,5 +233,36 @@ final class RexWindowTracker {
 
     private func prefString(_ key: String) -> String? {
         CFPreferencesCopyAppValue(key as CFString, Self.rexAppDomain) as? String
+    }
+}
+
+/// Decides whether a window from `CGWindowListCopyWindowInfo` hides the overlay.
+enum OverlayOcclusion {
+    /// System processes that keep transparent or full-screen windows above apps.
+    /// Notification Center, for example, keeps a full-screen layer 21 window on screen.
+    static let systemOwners: Set<String> = [
+        "Notification Center", "NotificationCenter", "WindowManager", "Window Server",
+        "Dock", "Control Center", "ControlCenter", "SystemUIServer", "Spotlight",
+    ]
+
+    /// Returns true only for an ordinary (layer 0), visible window of a regular app
+    /// that overlaps `overlayRect`. All rects are in CG coordinates.
+    static func occludes(
+        _ info: [String: Any],
+        overlayRect: CGRect,
+        ignoredPIDs: Set<pid_t>,
+        isRegularApp: (pid_t) -> Bool
+    ) -> Bool {
+        guard let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+              !ignoredPIDs.contains(pid) else { return false }
+        guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0 else { return false }
+        guard let alpha = info[kCGWindowAlpha as String] as? Double, alpha > 0.05 else { return false }
+        if let owner = info[kCGWindowOwnerName as String] as? String, systemOwners.contains(owner) {
+            return false
+        }
+        guard isRegularApp(pid) else { return false }
+        guard let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+              let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else { return false }
+        return rect.intersects(overlayRect)
     }
 }

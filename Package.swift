@@ -25,5 +25,6 @@ let package = Package(
         .executableTarget(name: "RexUsageOverlay", dependencies: ["UsageModels"]),
         .testTarget(name: "UsageFetchTests", dependencies: ["UsageFetch", "UsageModels"]),
         .testTarget(name: "ProxySteerTests", dependencies: ["ProxySteer", "UsageModels"]),
+        .testTarget(name: "RexUsageOverlayTests", dependencies: ["RexUsageOverlay"]),
     ]
 )

@@ -13,6 +13,8 @@ let package = Package(
         .executable(name: "aiusaged", targets: ["aiusaged"]),
         // Sets CLIProxyAPI routing weights from the daemon snapshot.
         .executable(name: "aiusage", targets: ["aiusage"]),
+        // Floating sidebar overlay that attaches to Rex's bottom-left sidebar.
+        .executable(name: "rex-usage-overlay", targets: ["RexUsageOverlay"]),
     ],
     targets: [
         .target(name: "UsageModels"),
@@ -20,6 +22,7 @@ let package = Package(
         .executableTarget(name: "aiusaged", dependencies: ["UsageFetch", "UsageModels"]),
         .target(name: "ProxySteer", dependencies: ["UsageModels"]),
         .executableTarget(name: "aiusage", dependencies: ["ProxySteer", "UsageModels"]),
+        .executableTarget(name: "RexUsageOverlay", dependencies: ["UsageModels"]),
         .testTarget(name: "UsageFetchTests", dependencies: ["UsageFetch", "UsageModels"]),
         .testTarget(name: "ProxySteerTests", dependencies: ["ProxySteer", "UsageModels"]),
     ]

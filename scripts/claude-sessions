@@ -21,8 +21,12 @@ Which rule decides running or idle (the RULE column names it per row):
     turn is in progress, so the session is running. `idle`, `waiting` (blocked on a
     permission or input prompt) and `shell` (idle, with only a background shell job
     left) mean idle. A record marked `spare` is a spare that nobody claimed: idle.
+  - `rollout`: current-user Codex sessions matched to their open rollout JSONL under
+    CODEX_HOME/sessions. The latest turn start/user message means running until a
+    task completion, abort, failure or final assistant message. Network and tool waits
+    stay running even with no CPU use. No age cutoff applies to an unfinished turn.
   - `cpu`: every other session. That covers other users' sessions, whose home folder this
-    script never reads, Codex sessions, and Claude sessions with no record. The session
+    script never reads, Codex without a readable rollout, and Claude with no record. The session
     is running when it and its child processes used at least THRESHOLD CPU seconds in a
     SAMPLE-second sample. The script takes the sample only when a row needs it.
 
@@ -188,6 +192,94 @@ def classify_record(rec):
     return ("running" if status in RUNNING_STATUS else "idle"), "status:" + status
 
 
+def codex_rollouts(pids):
+    """Match this user's native processes to their open CODEX_HOME/sessions files."""
+    paths = {}
+
+    def add(pid, path):
+        if "/sessions/" in path and re.fullmatch(r"rollout-.*\.jsonl", os.path.basename(path)):
+            paths.setdefault(pid, set()).add(path)
+
+    if not pids:
+        return paths
+    if LINUX:
+        for pid in pids:
+            for fd in glob.glob("/proc/%d/fd/*" % pid):
+                try:
+                    add(pid, os.readlink(fd))
+                except OSError:
+                    pass
+    else:
+        try:
+            out = subprocess.run(
+                ["lsof", "-a", "-p", ",".join(map(str, pids)), "-Fpn"],
+                capture_output=True, text=True, timeout=5,
+            ).stdout
+            pid = None
+            for line in out.splitlines():
+                if line.startswith("p") and line[1:].isdigit():
+                    pid = int(line[1:])
+                elif line.startswith("n") and pid in pids:
+                    add(pid, line[1:])
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return paths
+
+
+def reverse_lines(f):
+    """Read newest records first without loading an entire rollout into memory."""
+    f.seek(0, os.SEEK_END)
+    position = f.tell()
+    remainder = b""
+    while position:
+        size = min(position, 65536)
+        position -= size
+        f.seek(position)
+        lines = (f.read(size) + remainder).split(b"\n")
+        remainder = lines[0]
+        yield from reversed(lines[1:])
+    if remainder:
+        yield remainder
+
+
+def classify_rollout(path):
+    """A turn stays busy through network/tool waits until Codex records its end."""
+    try:
+        with open(path, "rb") as f:
+            for line in reverse_lines(f):
+                try:
+                    rec = json.loads(line)
+                except (ValueError, UnicodeDecodeError):
+                    continue  # A writer may not have finished its latest record.
+                if not isinstance(rec, dict):
+                    continue
+                payload = rec.get("payload")
+                if not isinstance(payload, dict):
+                    continue
+                kind = payload.get("type")
+                if rec.get("type") == "event_msg":
+                    if kind in {"task_complete", "turn_aborted", "task_failed"}:
+                        return "idle", "rollout:idle"
+                    if kind in {"task_started", "user_message"}:
+                        return "running", "rollout:busy"
+                if (rec.get("type") == "response_item" and kind == "message"
+                        and payload.get("role") == "assistant"
+                        and payload.get("channel") == "final"):
+                    return "idle", "rollout:idle"
+    except OSError:
+        pass
+    return None
+
+
+def classify_codex(paths):
+    # A resumed process can briefly hold both its old and new rollout open.
+    try:
+        path = max(paths, key=os.path.getmtime)
+    except (ValueError, OSError):
+        return None
+    return classify_rollout(path)
+
+
 def folder_of(pid, uid, rec):
     if rec and isinstance(rec.get("cwd"), str):
         return rec["cwd"]
@@ -219,6 +311,8 @@ def collect():
     procs = list_processes()
     me = os.getuid()
     records = session_records()
+    rollouts = codex_rollouts({pid for pid, (_, uid, _, args) in procs.items()
+                              if uid == me and program_of(args) == "codex"})
     rows = []
     for pid, (ppid, uid, etime, args) in sorted(procs.items()):
         prog = program_of(args)
@@ -226,6 +320,8 @@ def collect():
             continue
         rec = records.get(pid) if uid == me and prog.startswith("claude") else None
         decided = classify_record(rec) if rec else None
+        if prog == "codex" and uid == me:
+            decided = classify_codex(rollouts.get(pid, ()))
         folder = folder_of(pid, uid, rec)
         rows.append({
             "user": user_name(uid),
@@ -303,6 +399,65 @@ def self_test():
     assert program_of("node /home/x/.local/bin/codex exec -C .") is None
     assert program_of("/bin/zsh -c claude") is None
     assert program_of("/Users/x/.local/share/claude/versions/2.1.318 -p hi") == "claude"
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        rollout = os.path.join(tmp, "rollout-test.jsonl")
+        def write_events(*events):
+            with open(rollout, "w") as f:
+                for event in events:
+                    f.write(json.dumps(event) + "\n")
+        started = {"type": "event_msg", "payload": {"type": "task_started"}}
+        complete = {"type": "event_msg", "payload": {"type": "task_complete"}}
+        write_events(started)
+        os.utime(rollout, (1, 1))
+        assert classify_rollout(rollout) == ("running", "rollout:busy")
+        write_events(started, complete)
+        assert classify_rollout(rollout) == ("idle", "rollout:idle")
+        write_events(started, complete, started)
+        assert classify_rollout(rollout) == ("running", "rollout:busy")
+        write_events(started, {"type": "event_msg", "payload": {"type": "turn_aborted"}})
+        assert classify_rollout(rollout) == ("idle", "rollout:idle")
+        write_events(started, {"type": "response_item", "payload": {
+            "type": "message", "role": "assistant", "channel": "final"}})
+        assert classify_rollout(rollout) == ("idle", "rollout:idle")
+        write_events(started, {"type": "response_item", "payload": {
+            "type": "message", "role": "assistant", "channel": "commentary"}})
+        with open(rollout, "a") as f:
+            f.write('{"type":')
+        assert classify_rollout(rollout) == ("running", "rollout:busy")
+        # A large tool response crosses reverse-reader blocks and contains UTF-8.
+        write_events(started, {"type": "response_item", "payload": {
+            "type": "function_call_output", "output": "界" * 70000}})
+        assert classify_rollout(rollout) == ("running", "rollout:busy")
+        write_events(started, {"type": "event_msg", "payload": {"type": "task_failed"}})
+        assert classify_rollout(rollout) == ("idle", "rollout:idle")
+        write_events({"type": "event_msg", "payload": {"type": "user_message"}})
+        assert classify_rollout(rollout) == ("running", "rollout:busy")
+        write_events({"type": "session_meta", "payload": {"cwd": tmp}})
+        assert classify_rollout(rollout) is None
+        assert classify_rollout(os.path.join(tmp, "missing")) is None
+    # Exercise the count path: a sleeping native worker counts once; its node
+    # launcher and app-server helper do not. Claude still uses its own record.
+    from unittest.mock import patch
+    me = os.getuid()
+    fake_procs = {
+        10: (1, me, "01:00", "node /x/codex exec"),
+        11: (10, me, "01:00", "/x/vendor/bin/codex exec"),
+        12: (1, me, "01:00", "codex app-server"),
+        13: (1, me, "01:00", "claude --resume abc"),
+    }
+    module = sys.modules[__name__]
+    with patch.object(module, "list_processes", return_value=fake_procs), \
+            patch.object(module, "session_records", return_value={13: {"status": "waiting"}}), \
+            patch.object(module, "folder_of", return_value="/work"), \
+            patch.object(module, "codex_rollouts", return_value={11: {"rollout"}}) as discover, \
+            patch.object(module, "classify_codex", return_value=("running", "rollout:busy")), \
+            patch.object(module, "cpu_times", side_effect=AssertionError("CPU sampled")):
+        result = collect()
+        assert result["users"][user_name(me)] == {"running": 1, "idle": 1}
+        assert {r["pid"] for r in result["rows"]} == {11, 13}
+        assert result["sampleSeconds"] == 0
+        discover.assert_called_once_with({11})
     assert cpu_seconds("1:02.50") == 62.5
     assert cpu_seconds("01:02:03") == 3723
     assert cpu_seconds("2-00:00:01") == 172801

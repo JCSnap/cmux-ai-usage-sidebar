@@ -5,6 +5,8 @@ enum FetchError: LocalizedError {
     case noClientCredentials
     case badStatus(Int, String)
     case badPayload(String)
+    /// The account is set up but cannot be read now. The text is the reason.
+    case unavailable(String)
 
     var errorDescription: String? {
         switch self {
@@ -14,6 +16,7 @@ enum FetchError: LocalizedError {
                 + "or set ANTIGRAVITY_CLIENT_ID and ANTIGRAVITY_CLIENT_SECRET."
         case let .badStatus(code, body): "HTTP \(code): \(body.prefix(160))"
         case let .badPayload(what): "unexpected payload: \(what)"
+        case let .unavailable(reason): reason
         }
     }
 }

@@ -205,6 +205,7 @@ that reason:
 |---|---|---|
 | `claude` | `keychainService` | login keychain item |
 | `codex` | `codexHome` | `$CODEX_HOME/auth.json` |
+| `codex` | `codexProxyHost`, `codexProxyAuthDir` | a remote proxy's `codex-*.json`, see [A Codex login on a remote proxy](#a-codex-login-on-a-remote-proxy) |
 | `grok` | `grokHome` | `$GROK_HOME/auth.json` |
 | `antigravity` | `home` | `<home>/.gemini/antigravity-cli/antigravity-oauth-token` |
 
@@ -272,6 +273,29 @@ proxy. Set `cliProxyURL` to add one:
   If no account reports fresh usage, the pool shows an error without average bars.
 - `claude` and `codex` pools are supported. Discovery proposes one pool for
   each of them when the management key and an auth file of that provider exist.
+
+### A Codex login on a remote proxy
+
+A Codex login can live in a CLIProxyAPI on another host, so that only that
+proxy refreshes its token chain. Set `codexProxyHost` and `codexProxyAuthDir`
+to read it:
+
+```json
+{ "id": "c1", "provider": "codex", "displayName": "c1",
+  "codexProxyHost": "jcjustin@devbox",
+  "codexProxyAuthDir": "~/.cli-proxy-api-c1" }
+```
+
+- The daemon runs `ssh -o BatchMode=yes <host> /usr/bin/python3 -I - <dir>`
+  and sends a short script on standard input. The host needs nothing installed.
+- The script reads the access token from the one enabled `codex-*.json` in
+  `<dir>`. It calls the Codex usage endpoint and prints only the reply. It never
+  refreshes a token, writes a file, or prints a token.
+- The management API is not used, so it can stay off on that proxy.
+- When ssh cannot reach the host, the row says `via <host>, unreachable`.
+  Recent numbers stay on screen as stale.
+- An HTTP 401 means the proxy has not refreshed its token yet. The next read
+  after the proxy refreshes it succeeds.
 
 ### Daily pool burn
 

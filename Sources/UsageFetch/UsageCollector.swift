@@ -11,10 +11,15 @@ public struct UsageCollector: Sendable {
         .antigravity: AntigravityClient(),
     ]
     private let poolClient: any UsageProviderClient
+    private let remoteCodexClient: any UsageProviderClient
 
-    /// `poolClient` is injectable so a test can stand in for the proxy.
-    init(poolClient: any UsageProviderClient) {
+    /// The proxy clients are injectable so a test can stand in for the proxy.
+    init(
+        poolClient: any UsageProviderClient,
+        remoteCodexClient: any UsageProviderClient = RemoteCodexClient()
+    ) {
         self.poolClient = poolClient
+        self.remoteCodexClient = remoteCodexClient
     }
 
     /// How long numbers from a failed read stay on screen. Past this the row
@@ -78,7 +83,10 @@ public struct UsageCollector: Sendable {
     private func read(
         _ account: AccountConfig, earlier: UsageAccount?, now: Date
     ) async -> UsageAccount {
-        guard let client = account.isCLIProxyPool ? poolClient : clients[account.provider] else {
+        guard let client = account.isCLIProxyPool ? poolClient
+            : account.isRemoteCodexLogin ? remoteCodexClient
+            : clients[account.provider]
+        else {
             return Self.failed(
                 account, earlier: earlier, now: now,
                 detail: "no client for \(account.provider.rawValue)")

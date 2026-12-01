@@ -21,6 +21,14 @@ public struct AccountConfig: Codable, Sendable {
     /// CLIProxyAPI pool: file that holds the management key. Defaults to
     /// `~/.cli-proxy-api/management-key`.
     public let cliProxyKeyFile: String?
+    /// Codex login owned by a CLIProxyAPI on another host: the ssh
+    /// destination of that host, for example `jcjustin@devbox`. Only that
+    /// proxy may refresh the login, so the daemon reads usage there with the
+    /// proxy's current token and never holds the token itself.
+    public let codexProxyHost: String?
+    /// Codex login owned by a remote CLIProxyAPI: its auth directory on that
+    /// host, for example `~/.cli-proxy-api-c1`.
+    public let codexProxyAuthDir: String?
 
     public init(
         id: String,
@@ -31,7 +39,9 @@ public struct AccountConfig: Codable, Sendable {
         grokHome: String? = nil,
         home: String? = nil,
         cliProxyURL: String? = nil,
-        cliProxyKeyFile: String? = nil
+        cliProxyKeyFile: String? = nil,
+        codexProxyHost: String? = nil,
+        codexProxyAuthDir: String? = nil
     ) {
         self.id = id
         self.provider = provider
@@ -42,10 +52,15 @@ public struct AccountConfig: Codable, Sendable {
         self.home = home
         self.cliProxyURL = cliProxyURL
         self.cliProxyKeyFile = cliProxyKeyFile
+        self.codexProxyHost = codexProxyHost
+        self.codexProxyAuthDir = codexProxyAuthDir
     }
 
     /// Whether this account reads a CLIProxyAPI pool rather than one login.
     public var isCLIProxyPool: Bool { cliProxyURL != nil }
+
+    /// Whether this account is one Codex login on a remote proxy host.
+    public var isRemoteCodexLogin: Bool { provider == .codex && codexProxyHost != nil }
 }
 
 public struct Config: Codable, Sendable {

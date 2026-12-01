@@ -428,8 +428,11 @@ claude-sessions --json   # the same, for the status line
   app servers, and the Codex node launcher do not count.
 - A session of the current user with a record in `~/.claude*/sessions/` is
   running when the record says `busy`. `idle`, `waiting` and `shell` are idle.
+- Current-user Codex sessions use their open rollout file under `CODEX_HOME/sessions`.
+  A turn start stays running through API and tool waits until completion, abort,
+  failure or a final assistant message. No CPU use is required.
 - Other sessions are running when their process tree used 0.15 CPU seconds in a
-  3-second sample. This covers other users' sessions and Codex.
+  3-second sample. This covers other users and Codex without a readable rollout.
 - A firstmate lead is listed, but the counts leave it out.
 - The script only lists processes. It does not read another user's home folder.
 

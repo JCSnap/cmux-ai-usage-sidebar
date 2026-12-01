@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Pool ccusage JSON from the laptop, devbox and cloud. Python 3.9+, no dependencies."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shlex
+import signal
+import subprocess
+import sys
+
+HOSTS = {'laptop': None, 'devbox': 'zsh', 'cloud': 'bash'}
+TARGETS = {'devbox': 'jcjustin@devbox', 'cloud': 'jcjustin@devbox-cloud'}
+TOKEN_FIELDS = ('inputTokens', 'outputTokens', 'cacheCreationTokens', 'cacheReadTokens')
+METRICS = (*TOKEN_FIELDS, 'totalTokens', 'cost')
+
+
+def empty():
+    return {key: 0 for key in METRICS}
+
+
+def add(target, values):
+    for key in METRICS:
+        target[key] += values[key]
+
+
+def stop(process):
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.communicate()
+
+
+def run(command, timeout, source=None, env=None):
+    process = subprocess.Popen(command, stdin=subprocess.PIPE if source else subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               text=True, start_new_session=True, env=env)
+    try:
+        stdout, _ = process.communicate(source, timeout=timeout)
+    except BaseException:
+        stop(process)
+        raise
+    if process.returncode:
+        raise RuntimeError('command failed')
+    return stdout
+
+
+def config_dirs():
+    home = Path.home()
+    candidates = [*home.glob('.claude*'), home / '.config' / 'claude']
+    candidates += [Path(p).expanduser() for p in os.environ.get('CLAUDE_CONFIG_DIR', '').split(',') if p]
+    return sorted({str(path.resolve()) for path in candidates if path.is_dir()})
+
+
+def normalize(payload, mode):
+    """Only export dates, known agent names, model names and numeric usage."""
+    rows = {'claude': [], 'codex': []}
+    for period in payload[mode]:
+        date = period['period']
+        pattern = r'\d{4}-\d{2}-\d{2}' if mode == 'daily' else r'\d{4}-\d{2}'
+        if not re.fullmatch(pattern, date):
+            raise ValueError('invalid period')
+        # Never use unified totals: they also contain other agent providers.
+        for agent in period['agents']:
+            if agent['agent'] not in rows:
+                continue
+            for model in agent['modelBreakdowns']:
+                name = model['modelName']
+                if not isinstance(name, str) or not re.fullmatch(r'[\w./:@+ -]{1,160}', name):
+                    raise ValueError('invalid model')
+                values = empty()
+                for key in (*TOKEN_FIELDS, 'cost'):
+                    value = model.get(key, 0)
+                    if isinstance(value, bool) or not isinstance(value, (float, int)) or not math.isfinite(value) or value < 0:
+                        raise ValueError('invalid metric')
+                    values[key] = value
+                values['totalTokens'] = sum(values[key] for key in TOKEN_FIELDS)
+                rows[agent['agent']].append({'date': date, 'model': name, **values})
+    return rows
+
+
+def worker(args):
+    env = dict(os.environ, DO_NOT_TRACK='1', NO_COLOR='1')
+    dirs = config_dirs()
+    if dirs:
+        env['CLAUDE_CONFIG_DIR'] = ','.join(dirs)
+    command = ['npx', '--yes', 'ccusage@latest', args.mode, '--json', '--by-agent',
+               '--timezone', args.timezone]
+    if args.since:
+        command += ['--since', args.since]
+    try:
+        # Leave time for SSH setup and result delivery within the host deadline.
+        raw = run(command, max(0.1, args.timeout - min(5, args.timeout / 5)), env=env)
+        result = {'status': 'ok', 'rows': normalize(json.loads(raw), args.mode),
+                  'claudeConfigDirs': len(dirs)}
+    except subprocess.TimeoutExpired:
+        result = {'status': 'missing', 'reason': 'timed out'}
+    except (OSError, RuntimeError):
+        result = {'status': 'missing', 'reason': 'ccusage unavailable or failed'}
+    except (ValueError, KeyError, TypeError):
+        result = {'status': 'missing', 'reason': 'unsupported ccusage JSON'}
+    print(json.dumps(result, allow_nan=False))
+
+
+def collect(host, args, source):
+    options = ['--worker', args.mode, '--timeout', str(args.timeout), '--timezone', args.timezone]
+    if args.since:
+        options += ['--since', args.since]
+    if host == 'laptop':
+        command = [sys.executable, '-'] + options
+    else:
+        remote = shlex.join(['python3', '-'] + options)
+        command = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
+                   '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=1',
+                   TARGETS[host], shlex.join([HOSTS[host], '-lc', remote])]
+    try:
+        return json.loads(run(command, args.timeout, source=source))
+    except subprocess.TimeoutExpired:
+        return {'status': 'missing', 'reason': 'timed out'}
+    except (OSError, RuntimeError):
+        return {'status': 'missing', 'reason': 'unreachable or collector failed'}
+    except ValueError:
+        return {'status': 'missing', 'reason': 'invalid collector response'}
+
+
+def merge(results, args):
+    report = {'mode': args.mode, 'since': args.since, 'timezone': args.timezone,
+              'partial': any(r['status'] != 'ok' for r in results.values()),
+              'hosts': {host: {k: v for k, v in result.items() if k != 'rows'}
+                        for host, result in results.items()}, 'sections': {}}
+    for agent in ('claude', 'codex'):
+        grouped = {}
+        totals = {'hosts': {host: empty() for host in HOSTS}, 'total': empty()}
+        for host, result in results.items():
+            for item in result.get('rows', {}).get(agent, []):
+                key = (item['date'], item['model'])
+                row = grouped.setdefault(key, {'date': key[0], 'model': key[1],
+                    'hosts': {h: empty() for h in HOSTS}, 'total': empty()})
+                add(row['hosts'][host], item)
+                add(row['total'], item)
+                add(totals['hosts'][host], item)
+                add(totals['total'], item)
+        report['sections'][agent] = {'rows': [grouped[k] for k in sorted(grouped)], 'totals': totals}
+    return report
+
+
+def render(report):
+    print(f"Pooled {report['mode']} usage (USD, {report['timezone']})")
+    if report['partial']:
+        print('PARTIAL: totals exclude missing hosts.')
+    for host, result in report['hosts'].items():
+        status = (f"ok, {result['claudeConfigDirs']} Claude dirs" if result['status'] == 'ok'
+                  else 'MISSING, ' + result['reason'])
+        print(f'{host}: {status}')
+    for agent, section in report['sections'].items():
+        print('\n' + ('Claude Code' if agent == 'claude' else 'Codex'))
+        table = [['Date', 'Model', 'Tokens', *HOSTS, 'Total USD']]
+        for row in [*section['rows'], {'date': 'TOTAL', 'model': '', **section['totals']}]:
+            costs = [f"${row['hosts'][host]['cost']:,.2f}" if report['hosts'][host]['status'] == 'ok'
+                     else '-' for host in HOSTS]
+            table.append([row['date'], row['model'], f"{row['total']['totalTokens']:,.0f}",
+                          *costs, f"${row['total']['cost']:,.2f}"])
+        widths = [max(len(row[i]) for row in table) for i in range(len(table[0]))]
+        for row in table:
+            print('  '.join(value.ljust(widths[i]) if i < 2 else value.rjust(widths[i])
+                            for i, value in enumerate(row)))
+
+
+def since(value):
+    try:
+        if len(value) != 8 or not value.isdigit():
+            raise ValueError()
+        datetime.strptime(value, '%Y%m%d')
+        return value
+    except ValueError:
+        raise argparse.ArgumentTypeError('expected a valid date in YYYYMMDD format')
+
+
+def positive(value):
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        raise argparse.ArgumentTypeError('timeout must be a positive number')
+    return number
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('mode', nargs='?', choices=('daily', 'monthly'), default='daily')
+    parser.add_argument('--since', type=since, metavar='YYYYMMDD')
+    parser.add_argument('--json', action='store_true', help='print aggregated usage and host status as JSON')
+    parser.add_argument('--timeout', type=positive, default=60, metavar='SECONDS', help='per-host deadline (default: 60)')
+    parser.add_argument('--timezone', default='UTC', help='IANA timezone shared by every host (default: UTC)')
+    parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.worker:
+        worker(args)
+        return 0
+    source = Path(__file__).read_text()
+    with ThreadPoolExecutor(max_workers=len(HOSTS)) as pool:
+        futures = {host: pool.submit(collect, host, args, source) for host in HOSTS}
+        results = {host: future.result() for host, future in futures.items()}
+    report = merge(results, args)
+    if args.json:
+        print(json.dumps(report, indent=2, allow_nan=False))
+    else:
+        render(report)
+    return int(all(result['status'] != 'ok' for result in results.values()))
+
+
+if __name__ == '__main__':
+    sys.exit(main())

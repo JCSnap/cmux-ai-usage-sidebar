@@ -436,6 +436,56 @@ claude-sessions --json   # the same, for the status line
 - A firstmate lead is listed, but the counts leave it out.
 - The script only lists processes. It does not read another user's home folder.
 
+## Pooled usage across machines
+
+`bin/ccusage-pool` combines usage from this laptop, `jcjustin@devbox`, and
+`jcjustin@devbox-cloud`. It needs Python 3.9+, Node.js/npm on each machine,
+and existing SSH access to the two remote hosts.
+
+```bash
+./bin/ccusage-pool                              # daily, all recorded dates
+./bin/ccusage-pool daily --since 20261201
+./bin/ccusage-pool monthly --since 20261101
+./bin/ccusage-pool --since 20261201 --json
+./bin/ccusage-pool --timeout 20 --timezone Asia/Singapore
+```
+
+The table shows tokens and per-host USD costs, with separate Claude Code and
+Codex sections. JSON includes input, output, cache creation, cache read and total
+tokens, costs by date and model, per-host totals, and host status.
+Dates use UTC on every host by default. `--since YYYYMMDD` is inclusive.
+
+All three hosts run concurrently. Each has a 60-second deadline, including SSH
+setup. Change it with `--timeout SECONDS`. A missing host shows `MISSING` and `-`
+in its cost column. Partial totals include only hosts that answered. Exit status
+is 0 when at least one host answered, 1 when all are missing, and 2 for invalid
+arguments. `--json` reports the same condition through `partial` and `hosts`.
+
+Each host runs `npx --yes ccusage@latest daily --json --by-agent`, or `monthly`,
+with the date filter and shared timezone. Current ccusage includes Codex;
+`@ccusage/codex@latest` is deprecated and exits with a migration message.
+Only the Claude and Codex agent breakdowns enter the pooled report.
+
+The collector discovers existing `~/.claude*` directories, `~/.config/claude`,
+and directories from that host's `CLAUDE_CONFIG_DIR`. It deduplicates symlinks
+and passes the paths to ccusage as comma-separated `CLAUDE_CONFIG_DIR`.
+Codex uses ccusage's default discovery and the host's existing `CODEX_HOME`.
+The devbox command uses `zsh -lc`; cloud uses `bash -lc`.
+No collector is installed remotely. Usage logs and credentials are unchanged;
+npx and ccusage may populate their package and pricing caches. Telemetry is
+disabled. Raw subprocess output and errors are suppressed to keep credentials,
+session names and project paths out of reports.
+
+Costs are ccusage estimates, not invoices or subscription charges. Logs copied
+between machines can count twice; this command sums each host's report.
+It does not reconcile sessions across hosts.
+
+Run the CLI boundary tests with:
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s Tests -p 'test_ccusage_pool.py'
+```
+
 ## Verify
 
 List the accounts this machine has:

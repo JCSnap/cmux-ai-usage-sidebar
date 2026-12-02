@@ -15,6 +15,7 @@ swift build -c release --product rex-usage-overlay
 
 echo "==> Installing to $bin_dir/rex-usage-overlay"
 mkdir -p "$bin_dir" "$log_dir"
+rm -f "$bin_dir/rex-usage-overlay"
 install -m 755 "$root/.build/release/rex-usage-overlay" "$bin_dir/rex-usage-overlay"
 
 echo "==> Writing $plist"
@@ -43,12 +44,10 @@ cat > "$plist" <<PLIST
 PLIST
 
 echo "==> Starting LaunchAgent $label"
-if launchctl print "gui/$UID/$label" >/dev/null 2>&1; then
-    launchctl kickstart -k "gui/$UID/$label"
-else
-    launchctl bootstrap "gui/$UID" "$plist"
-    launchctl kickstart -k "gui/$UID/$label"
-fi
+# Bootout before bootstrap so launchd refreshes the cached ad-hoc cdhash (LWCR).
+launchctl bootout "gui/$UID/$label" 2>/dev/null || true
+launchctl bootstrap "gui/$UID" "$plist"
+launchctl kickstart -k "gui/$UID/$label"
 
 echo "==> Done. rex-usage-overlay is running."
 echo "    Logs: $log_dir/rex-usage-overlay.log"

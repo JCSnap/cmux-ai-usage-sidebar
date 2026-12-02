@@ -21,8 +21,9 @@ final class OverlayAppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
+        let bgColor = NSColor(calibratedRed: 0.105, green: 0.110, blue: 0.125, alpha: 1.0)
+        panel.isOpaque = true
+        panel.backgroundColor = bgColor
         panel.hasShadow = false
         panel.level = .floating
         panel.hidesOnDeactivate = false
@@ -49,7 +50,7 @@ final class OverlayAppDelegate: NSObject, NSApplicationDelegate {
 
         let hosting = NSHostingView(rootView: rootView)
         hosting.wantsLayer = true
-        hosting.layer?.backgroundColor = NSColor.clear.cgColor
+        hosting.layer?.backgroundColor = bgColor.cgColor
         panel.contentView = hosting
         self.panel = panel
 

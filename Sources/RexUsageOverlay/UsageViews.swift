@@ -173,10 +173,12 @@ struct RexUsageOverlayView: View {
             case .loading:
                 ProgressView().controlSize(.mini)
             case .live:
-                Text(store.snapshot.generatedAt, format: .relative(presentation: .numeric))
-                    .font(.system(size: 8.5))
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
+                TimelineView(.periodic(from: store.snapshot.generatedAt, by: 60)) { context in
+                    Text(Self.freshnessLabel(for: store.snapshot.generatedAt, now: context.date))
+                        .font(.system(size: 8.5))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
             case let .unreachable(reason):
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 10))
@@ -263,6 +265,16 @@ struct RexUsageOverlayView: View {
                 }
             }
         }
+    }
+
+    nonisolated static func freshnessLabel(for date: Date, now: Date = .now) -> String {
+        let seconds = Int(now.timeIntervalSince(date))
+        if seconds < 60 { return "now" }
+        let minutes = seconds / 60
+        if minutes < 60 { return "\(minutes)m ago" }
+        let hours = minutes / 60
+        if hours < 24 { return "\(hours)h ago" }
+        return "\(hours / 24)d ago"
     }
 
     private var emptyState: some View {

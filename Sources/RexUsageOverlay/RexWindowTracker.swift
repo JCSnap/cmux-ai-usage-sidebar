@@ -47,11 +47,42 @@ final class RexWindowTracker {
 
     var onPlacementChange: ((RexSidebarPlacement) -> Void)?
 
+    private enum PollMode: Equatable {
+        case paused
+        case fast
+        case idleActive
+        case idleBackground
+
+        var interval: TimeInterval? {
+            switch self {
+            case .paused: nil
+            case .fast: 0.08
+            case .idleActive: 1.0
+            case .idleBackground: 2.0
+            }
+        }
+    }
+
+    private struct RexSidebarPrefs {
+        let sidebarCollapsed: Bool
+        let showsActivity: Bool
+        let tabStyle: String
+        let sidebarPosition: String
+        let sidebarWidth: CGFloat
+    }
+
     private var timer: Timer?
+    private var pollMode: PollMode = .paused
+    private var fastUntil: CFAbsoluteTime = 0
     private var lastPlacement: RexSidebarPlacement?
-    private var lastRexActive = false
     private var overlayWindowNumber: Int = 0
     private var workspaceObservers: [NSObjectProtocol] = []
+    private var mouseMonitor: Any?
+
+    private var cachedRexApp: NSRunningApplication?
+    private var regularAppCache: [pid_t: Bool] = [:]
+    private var cachedPrefs: RexSidebarPrefs?
+    private var lastPrefsSyncTime: CFAbsoluteTime = 0
 
     init() {
         let savedHeight = UserDefaults.standard.double(forKey: "RexUsageOverlay.expandedHeight")
@@ -69,38 +100,128 @@ final class RexWindowTracker {
 
     func start() {
         let center = NSWorkspace.shared.notificationCenter
-        let names: [NSNotification.Name] = [
+        let refreshNames: [NSNotification.Name] = [
             NSWorkspace.didActivateApplicationNotification,
             NSWorkspace.didHideApplicationNotification,
             NSWorkspace.didUnhideApplicationNotification,
             NSWorkspace.activeSpaceDidChangeNotification,
-            NSWorkspace.didTerminateApplicationNotification,
-            NSWorkspace.didLaunchApplicationNotification,
         ]
-        for name in names {
+        for name in refreshNames {
             let obs = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.updateNow() }
+                Task { @MainActor in
+                    self?.boostFastPolling(duration: 0.6)
+                    self?.updateNow()
+                }
             }
             workspaceObservers.append(obs)
         }
 
-        // Fast poll when Rex is active, gentler poll when in background.
-        scheduleTimer(interval: 0.1)
+        let launchObs = center.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            Task { @MainActor in
+                guard let self else { return }
+                if let app {
+                    self.regularAppCache[app.processIdentifier] = (app.activationPolicy == .regular)
+                    if app.bundleIdentifier == Self.rexBundleID {
+                        self.cachedRexApp = app
+                    }
+                }
+                self.boostFastPolling(duration: 0.6)
+                self.updateNow()
+            }
+        }
+        workspaceObservers.append(launchObs)
+
+        let terminateObs = center.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            Task { @MainActor in
+                guard let self else { return }
+                if let app {
+                    self.regularAppCache.removeValue(forKey: app.processIdentifier)
+                    if app.bundleIdentifier == Self.rexBundleID || app.processIdentifier == self.cachedRexApp?.processIdentifier {
+                        self.cachedRexApp = nil
+                    }
+                }
+                self.boostFastPolling(duration: 0.6)
+                self.updateNow()
+            }
+        }
+        workspaceObservers.append(terminateObs)
+
+        let screenObs = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.boostFastPolling(duration: 0.6)
+                self?.updateNow()
+            }
+        }
+        workspaceObservers.append(screenObs)
+
+        // Lightweight global mouse monitor: only bumps the fast-poll deadline while the user
+        // is clicking/dragging windows or sidebar dividers. Does no IPC itself.
+        mouseMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
+        ) { [weak self] event in
+            let isRelease = event.type == .leftMouseUp
+            Task { @MainActor in
+                guard let self, self.pollMode != .paused else { return }
+                self.boostFastPolling(duration: isRelease ? 0.4 : 0.6)
+                if isRelease {
+                    self.updateNow()
+                }
+            }
+        }
+
+        boostFastPolling(duration: 0.6)
         updateNow()
     }
 
     func stop() {
         timer?.invalidate()
         timer = nil
+        pollMode = .paused
+        if let mouseMonitor {
+            NSEvent.removeMonitor(mouseMonitor)
+            self.mouseMonitor = nil
+        }
         let center = NSWorkspace.shared.notificationCenter
         for obs in workspaceObservers {
             center.removeObserver(obs)
+            NotificationCenter.default.removeObserver(obs)
         }
         workspaceObservers.removeAll()
+        cachedRexApp = nil
+        regularAppCache.removeAll()
+        cachedPrefs = nil
     }
 
-    private func scheduleTimer(interval: TimeInterval) {
+    private func boostFastPolling(duration: TimeInterval) {
+        let target = CFAbsoluteTimeGetCurrent() + duration
+        if target > fastUntil {
+            fastUntil = target
+        }
+        if pollMode != .fast, let rexApp = resolvedRexApp(), !rexApp.isHidden {
+            setPollMode(.fast)
+        }
+    }
+
+    private func setPollMode(_ mode: PollMode) {
+        guard mode != pollMode else { return }
+        pollMode = mode
         timer?.invalidate()
+        timer = nil
+        guard let interval = mode.interval else { return }
         let t = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.updateNow() }
         }
@@ -108,41 +229,89 @@ final class RexWindowTracker {
         timer = t
     }
 
+    private func resolvedRexApp() -> NSRunningApplication? {
+        if let app = cachedRexApp, !app.isTerminated {
+            return app
+        }
+        let app = NSWorkspace.shared.runningApplications.first(where: {
+            $0.bundleIdentifier == Self.rexBundleID
+        })
+        cachedRexApp = app
+        return app
+    }
+
+    private func isRegularApp(_ pid: pid_t) -> Bool {
+        if let cached = regularAppCache[pid] {
+            return cached
+        }
+        let regular = NSRunningApplication(processIdentifier: pid)?.activationPolicy == .regular
+        regularAppCache[pid] = regular
+        return regular
+    }
+
+    private func readSidebarPrefs(now: CFAbsoluteTime) -> RexSidebarPrefs {
+        // Avoid hammering cfprefsd on every 80ms drag tick; refresh at most every 0.4s.
+        if let cachedPrefs, now - lastPrefsSyncTime < 0.4 {
+            return cachedPrefs
+        }
+        lastPrefsSyncTime = now
+        CFPreferencesAppSynchronize(Self.rexAppDomain)
+        let prefs = RexSidebarPrefs(
+            sidebarCollapsed: prefBool("Workspace.sidebarCollapsed") ?? false,
+            showsActivity: prefBool("Workspace.sidebarShowsActivity") ?? false,
+            tabStyle: prefString("Workspace.tabStyle") ?? "vertical",
+            sidebarPosition: prefString("Workspace.sidebarPosition") ?? "left",
+            sidebarWidth: CGFloat(prefDouble("Workspace.sidebarWidth") ?? 167)
+        )
+        cachedPrefs = prefs
+        return prefs
+    }
+
     func updateNow() {
-        let placement = computePlacement()
+        let now = CFAbsoluteTimeGetCurrent()
+        let rexApp = resolvedRexApp()
+        guard let rexApp, !rexApp.isHidden else {
+            let hidden = RexSidebarPlacement(frame: .zero, visible: false)
+            if hidden != lastPlacement {
+                lastPlacement = hidden
+                onPlacementChange?(hidden)
+            }
+            setPollMode(.paused)
+            return
+        }
+
+        let placement = computePlacement(rexApp: rexApp, now: now)
         if placement != lastPlacement {
             lastPlacement = placement
             onPlacementChange?(placement)
+            // Keep fast polling briefly to follow drags/animations smoothly.
+            let target = now + 0.5
+            if target > fastUntil {
+                fastUntil = target
+            }
         }
 
-        let rexActive = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Self.rexBundleID
-        if rexActive != lastRexActive {
-            lastRexActive = rexActive
-            scheduleTimer(interval: rexActive ? 0.08 : 0.4)
+        let mouseDown = CGEventSource.buttonState(.combinedSessionState, button: .left)
+        if mouseDown || now < fastUntil {
+            setPollMode(.fast)
+        } else {
+            let rexActive = NSWorkspace.shared.frontmostApplication?.processIdentifier == rexApp.processIdentifier
+            setPollMode(rexActive ? .idleActive : .idleBackground)
         }
     }
 
-    private func computePlacement() -> RexSidebarPlacement {
-        // 1. Check that Rex is running and not hidden.
-        guard let rexApp = NSWorkspace.shared.runningApplications.first(where: {
-            $0.bundleIdentifier == Self.rexBundleID
-        }), !rexApp.isHidden else {
+    private func computePlacement(rexApp: NSRunningApplication, now: CFAbsoluteTime) -> RexSidebarPlacement {
+        // 1. Read Rex's live sidebar preferences (throttled to avoid cfprefsd storms).
+        let prefs = readSidebarPrefs(now: now)
+
+        guard !prefs.sidebarCollapsed,
+              !prefs.showsActivity,
+              prefs.tabStyle == "vertical",
+              prefs.sidebarWidth >= 100 else {
             return RexSidebarPlacement(frame: .zero, visible: false)
         }
 
-        // 2. Read Rex's live sidebar preferences.
-        CFPreferencesAppSynchronize(Self.rexAppDomain)
-        let sidebarCollapsed = prefBool("Workspace.sidebarCollapsed") ?? false
-        let showsActivity = prefBool("Workspace.sidebarShowsActivity") ?? false
-        let tabStyle = prefString("Workspace.tabStyle") ?? "vertical"
-        let sidebarPosition = prefString("Workspace.sidebarPosition") ?? "left"
-        let sidebarWidth = CGFloat(prefDouble("Workspace.sidebarWidth") ?? 167)
-
-        guard !sidebarCollapsed, !showsActivity, tabStyle == "vertical", sidebarWidth >= 100 else {
-            return RexSidebarPlacement(frame: .zero, visible: false)
-        }
-
-        // 3. Find Rex's frontmost workspace window on screen via CGWindowListCopyWindowInfo.
+        // 2. Find Rex's frontmost workspace window on screen via CGWindowListCopyWindowInfo.
         let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         guard let windowList = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else {
             return RexSidebarPlacement(frame: .zero, visible: false)
@@ -173,36 +342,34 @@ final class RexWindowTracker {
             return RexSidebarPlacement(frame: .zero, visible: false)
         }
 
-        // 4. Compute the target overlay rect in CG coordinates first (for occlusion check).
+        // 3. Compute the target overlay rect in CG coordinates first (for occlusion check).
         let maxAvailableHeight = max(Self.collapsedHeight, cgRect.height - Self.bottomToolbarInset - Self.topSafeInset)
         let targetHeight = isExpanded
             ? min(maxAvailableHeight, max(110, desiredExpandedHeight))
             : Self.collapsedHeight
 
-        let overlayWidth = max(100, sidebarWidth - Self.horizontalInset * 2)
-        let overlayCGX: CGFloat = sidebarPosition == "right"
-            ? (cgRect.maxX - sidebarWidth + Self.horizontalInset)
+        let overlayWidth = max(100, prefs.sidebarWidth - Self.horizontalInset * 2)
+        let overlayCGX: CGFloat = prefs.sidebarPosition == "right"
+            ? (cgRect.maxX - prefs.sidebarWidth + Self.horizontalInset)
             : (cgRect.minX + Self.horizontalInset)
         let overlayCGY: CGFloat = cgRect.maxY - Self.bottomToolbarInset - targetHeight
         let overlayCGRect = CGRect(x: overlayCGX, y: overlayCGY, width: overlayWidth, height: targetHeight)
 
-        // 5. Hide if another app's ordinary window is above Rex and overlaps our sidebar area.
+        // 4. Hide if another app's ordinary window is above Rex and overlaps our sidebar area.
         let myPID = ProcessInfo.processInfo.processIdentifier
         for idx in 0..<rexIdx {
             let occluded = OverlayOcclusion.occludes(
                 windowList[idx],
                 overlayRect: overlayCGRect,
                 ignoredPIDs: [myPID, rexPID],
-                isRegularApp: { pid in
-                    NSRunningApplication(processIdentifier: pid)?.activationPolicy == .regular
-                }
+                isRegularApp: { pid in self.isRegularApp(pid) }
             )
             if occluded {
                 return RexSidebarPlacement(frame: .zero, visible: false)
             }
         }
 
-        // 6. Convert CG rect (origin top-left of primary screen) to AppKit rect (origin bottom-left of primary screen).
+        // 5. Convert CG rect (origin top-left of primary screen) to AppKit rect (origin bottom-left of primary screen).
         guard let primaryHeight = NSScreen.screens.first?.frame.height else {
             return RexSidebarPlacement(frame: .zero, visible: false)
         }
@@ -260,9 +427,9 @@ enum OverlayOcclusion {
         if let owner = info[kCGWindowOwnerName as String] as? String, systemOwners.contains(owner) {
             return false
         }
-        guard isRegularApp(pid) else { return false }
         guard let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
-              let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else { return false }
-        return rect.intersects(overlayRect)
+              let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+              rect.intersects(overlayRect) else { return false }
+        return isRegularApp(pid)
     }
 }

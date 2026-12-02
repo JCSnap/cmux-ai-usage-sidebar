@@ -43,3 +43,23 @@ private func occludes(_ info: [String: Any], regular: Bool = true) -> Bool {
     let ownOverlay = window(owner: "rex-usage-overlay", pid: 1, layer: 0, bounds: sidebar)
     #expect(!occludes(ownOverlay))
 }
+
+@Test func nonOverlappingWindowSkipsRegularAppLookup() {
+    let away = window(owner: "Google Chrome", pid: 900, layer: 0, bounds: CGRect(x: 600, y: 0, width: 400, height: 300))
+    var called = false
+    let result = OverlayOcclusion.occludes(away, overlayRect: sidebar, ignoredPIDs: [1, 2], isRegularApp: { _ in
+        called = true
+        return true
+    })
+    #expect(!result)
+    #expect(!called)
+}
+
+@Test func freshnessLabelFormatsMinuteGranularity() {
+    let base = Date(timeIntervalSince1970: 1_700_000_000)
+    #expect(RexUsageOverlayView.freshnessLabel(for: base, now: base.addingTimeInterval(15)) == "now")
+    #expect(RexUsageOverlayView.freshnessLabel(for: base, now: base.addingTimeInterval(60)) == "1m ago")
+    #expect(RexUsageOverlayView.freshnessLabel(for: base, now: base.addingTimeInterval(35 * 60)) == "35m ago")
+    #expect(RexUsageOverlayView.freshnessLabel(for: base, now: base.addingTimeInterval(3 * 3600)) == "3h ago")
+    #expect(RexUsageOverlayView.freshnessLabel(for: base, now: base.addingTimeInterval(48 * 3600)) == "2d ago")
+}

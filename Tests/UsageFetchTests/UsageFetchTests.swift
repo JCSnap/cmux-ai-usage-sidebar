@@ -725,6 +725,57 @@ private final class GrokLockReplacementHook: @unchecked Sendable {
     #expect(windows.map(\.group) == ["Gemini Models", "Gemini Models"])
 }
 
+@Test func antigravityMergesModelQuotaResetTimesAndMissingGeminiGroup() throws {
+    let summary = try AntigravityClient.parseWindows(from: [
+        "groups": [
+            [
+                "displayName": "Claude and GPT models",
+                "buckets": [
+                    ["window": "weekly", "remainingFraction": 1.0],
+                    ["window": "5h", "remainingFraction": 1.0],
+                ],
+            ],
+        ],
+    ])
+    let quota: [String: Any] = [
+        "buckets": [
+            ["modelId": "claude-opus-5-5-high", "remainingFraction": 1.0, "resetTime": "2026-12-03T11:41:32Z"],
+            ["modelId": "gemini-4-hydrogen-sonar", "remainingFraction": 0.87, "resetTime": "2026-12-03T11:01:31Z"],
+            ["modelId": "gemini-3-flash", "remainingFraction": 0.90, "resetTime": "2026-12-03T11:05:00Z"],
+            ["modelId": "tab_flash_lite_preview", "remainingFraction": 1.0],
+        ],
+    ]
+    let merged = AntigravityClient.mergeModelQuota(quota, into: summary)
+    #expect(merged.count == 3)
+    #expect(merged[0].group == "Claude and GPT models")
+    #expect(merged[0].label == "5h")
+    #expect(merged[0].resetsAt == Date.fromISO8601("2026-12-03T11:41:32Z"))
+    #expect(merged[1].group == "Claude and GPT models")
+    #expect(merged[1].label == "7d")
+    #expect(merged[1].resetsAt == nil)
+    #expect(merged[2].group == "Gemini Models")
+    #expect(merged[2].label == "5h")
+    #expect(merged[2].usedPercent == 13)
+    #expect(merged[2].resetsAt == Date.fromISO8601("2026-12-03T11:01:31Z"))
+}
+
+@Test func antigravityMergeDoesNotDuplicateExistingGeminiGroupOrOverwriteReset() throws {
+    let existingReset = try #require(Date.fromISO8601("2026-12-03T10:00:00Z"))
+    let summary = [
+        UsageWindow(group: "Gemini Models", label: "5h", usedFraction: 0.2, resetsAt: existingReset),
+        UsageWindow(group: "Gemini Models", label: "7d", usedFraction: 0.1, resetsAt: nil),
+    ]
+    let quota: [String: Any] = [
+        "buckets": [
+            ["modelId": "gemini-4-hydrogen-sonar", "remainingFraction": 0.87, "resetTime": "2026-12-03T11:01:31Z"],
+        ],
+    ]
+    let merged = AntigravityClient.mergeModelQuota(quota, into: summary)
+    #expect(merged.count == 2)
+    #expect(merged[0].resetsAt == existingReset)
+    #expect(merged[1].resetsAt == nil)
+}
+
 @Test func usedPercentClampsAndRounds() {
     #expect(UsageWindow(label: "5h", usedFraction: 0.094).usedPercent == 9)
     #expect(UsageWindow(label: "5h", usedFraction: 1.4).usedPercent == 100)

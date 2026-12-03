@@ -824,22 +824,34 @@ struct AntigravityClient: UsageProviderClient {
         // so refresh unconditionally rather than checking the expiry field.
         let accessToken = try await Self.refresh(refreshToken)
 
-        // Antigravity CLI bills against daily-cloudcode-pa and version-gates
-        // the "Gemini Models" quota group on User-Agent (>= 2.x). Older or
-        // unversioned User-Agents only return "Claude and GPT models", and
-        // cloudcode-pa.googleapis.com reports 0% for daily-channel usage.
+        // Antigravity CLI bills against daily-cloudcode-pa. `retrieveUserQuotaSummary`
+        // returns grouped 5h/7d buckets, but omits `resetTime` on untouched buckets
+        // and may omit the "Gemini Models" group. `retrieveUserQuota` returns
+        // per-model 5h buckets with `resetTime` for both Claude and Gemini models,
+        // so merge it in best-effort to backfill reset times and missing groups.
+        let headers = [
+            "Authorization": "Bearer \(accessToken)",
+            "Content-Type": "application/json",
+            "User-Agent": "antigravity/2.5.13 darwin/arm64",
+        ]
         var request = Http.get(
             "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
-            headers: [
-                "Authorization": "Bearer \(accessToken)",
-                "Content-Type": "application/json",
-                "User-Agent": "antigravity/2.5.13 darwin/arm64",
-            ])
+            headers: headers)
         request.httpMethod = "POST"
         request.httpBody = Data("{}".utf8)
 
         let payload = try await Http.json(request)
-        let windows = try Self.parseWindows(from: payload)
+        var windows = try Self.parseWindows(from: payload)
+
+        var quotaRequest = Http.get(
+            "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota",
+            headers: headers)
+        quotaRequest.httpMethod = "POST"
+        quotaRequest.httpBody = Data("{}".utf8)
+        if let quotaPayload = try? await Http.json(quotaRequest) {
+            windows = Self.mergeModelQuota(quotaPayload, into: windows)
+        }
+
         return ProviderReading(
             email: root.string("id_token_email"),
             windows: windows)
@@ -871,6 +883,80 @@ struct AntigravityClient: UsageProviderClient {
         }
         guard !windows.isEmpty else { throw FetchError.badPayload("no quota buckets") }
         return windows
+    }
+
+    /// Merges per-model 5h buckets from `retrieveUserQuota` into the summary
+    /// windows: backfills missing `5h` `resetsAt` values on matching groups and
+    /// appends any missing model family (such as "Gemini Models").
+    static func mergeModelQuota(
+        _ quotaPayload: [String: Any],
+        into summaryWindows: [UsageWindow]
+    ) -> [UsageWindow] {
+        guard let buckets = quotaPayload["buckets"] as? [[String: Any]], !buckets.isEmpty else {
+            return summaryWindows
+        }
+
+        struct FamilyQuota {
+            var usedFraction: Double
+            var resetsAt: Date?
+        }
+
+        var byFamily: [String: FamilyQuota] = [:]
+        for bucket in buckets {
+            guard let modelId = bucket.string("modelId"),
+                  let family = Self.modelFamily(for: modelId)
+            else { continue }
+            let used = max(0, min(1, 1 - (bucket.double("remainingFraction") ?? 1)))
+            let reset = bucket.string("resetTime").flatMap(Date.fromISO8601)
+            if var existing = byFamily[family] {
+                existing.usedFraction = max(existing.usedFraction, used)
+                if let reset {
+                    existing.resetsAt = existing.resetsAt.map { min($0, reset) } ?? reset
+                }
+                byFamily[family] = existing
+            } else {
+                byFamily[family] = FamilyQuota(usedFraction: used, resetsAt: reset)
+            }
+        }
+        guard !byFamily.isEmpty else { return summaryWindows }
+
+        let familyByLower = Dictionary(
+            uniqueKeysWithValues: byFamily.map { ($0.key.lowercased(), $0.value) })
+
+        var merged = summaryWindows.map { window -> UsageWindow in
+            guard window.label == "5h",
+                  window.resetsAt == nil,
+                  let group = window.group?.lowercased(),
+                  let family = familyByLower[group],
+                  let resetsAt = family.resetsAt
+            else { return window }
+            return UsageWindow(
+                group: window.group,
+                label: window.label,
+                usedFraction: window.usedFraction,
+                resetsAt: resetsAt)
+        }
+
+        let existingGroups = Set(merged.compactMap { $0.group?.lowercased() })
+        for family in ["Gemini Models", "Claude and GPT models"] {
+            guard !existingGroups.contains(family.lowercased()),
+                  let quota = byFamily[family]
+            else { continue }
+            merged.append(UsageWindow(
+                group: family,
+                label: "5h",
+                usedFraction: quota.usedFraction,
+                resetsAt: quota.resetsAt))
+        }
+        return merged
+    }
+
+    private static func modelFamily(for modelId: String) -> String? {
+        let lower = modelId.lowercased()
+        if lower.hasPrefix("tab_") { return nil }
+        if lower.hasPrefix("gemini") { return "Gemini Models" }
+        if lower.hasPrefix("claude") || lower.hasPrefix("gpt") { return "Claude and GPT models" }
+        return nil
     }
 
     private static func windowOrder(_ label: String) -> Int {

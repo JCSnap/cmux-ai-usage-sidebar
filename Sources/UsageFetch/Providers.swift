@@ -882,7 +882,7 @@ struct AntigravityClient: UsageProviderClient {
             .map(\.element)
         }
         guard !windows.isEmpty else { throw FetchError.badPayload("no quota buckets") }
-        return windows
+        return Self.sortByGroup(windows)
     }
 
     /// Merges per-model 5h buckets from `retrieveUserQuota` into the summary
@@ -893,7 +893,7 @@ struct AntigravityClient: UsageProviderClient {
         into summaryWindows: [UsageWindow]
     ) -> [UsageWindow] {
         guard let buckets = quotaPayload["buckets"] as? [[String: Any]], !buckets.isEmpty else {
-            return summaryWindows
+            return Self.sortByGroup(summaryWindows)
         }
 
         struct FamilyQuota {
@@ -918,7 +918,7 @@ struct AntigravityClient: UsageProviderClient {
                 byFamily[family] = FamilyQuota(usedFraction: used, resetsAt: reset)
             }
         }
-        guard !byFamily.isEmpty else { return summaryWindows }
+        guard !byFamily.isEmpty else { return Self.sortByGroup(summaryWindows) }
 
         let familyByLower = Dictionary(
             uniqueKeysWithValues: byFamily.map { ($0.key.lowercased(), $0.value) })
@@ -948,7 +948,26 @@ struct AntigravityClient: UsageProviderClient {
                 usedFraction: quota.usedFraction,
                 resetsAt: quota.resetsAt))
         }
-        return merged
+        return Self.sortByGroup(merged)
+    }
+
+    private static func sortByGroup(_ windows: [UsageWindow]) -> [UsageWindow] {
+        windows
+            .enumerated()
+            .sorted { lhs, rhs in
+                let lRank = groupOrder(lhs.element.group)
+                let rRank = groupOrder(rhs.element.group)
+                return lRank != rRank ? lRank < rRank : lhs.offset < rhs.offset
+            }
+            .map(\.element)
+    }
+
+    private static func groupOrder(_ group: String?) -> Int {
+        switch group?.lowercased() {
+        case let g? where g.contains("gemini"): 0
+        case let g? where g.contains("claude") || g.contains("gpt"): 1
+        default: 2
+        }
     }
 
     private static func modelFamily(for modelId: String) -> String? {

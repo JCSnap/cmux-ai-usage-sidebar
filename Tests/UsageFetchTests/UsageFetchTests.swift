@@ -747,16 +747,16 @@ private final class GrokLockReplacementHook: @unchecked Sendable {
     ]
     let merged = AntigravityClient.mergeModelQuota(quota, into: summary)
     #expect(merged.count == 3)
-    #expect(merged[0].group == "Claude and GPT models")
+    #expect(merged[0].group == "Gemini Models")
     #expect(merged[0].label == "5h")
-    #expect(merged[0].resetsAt == Date.fromISO8601("2026-12-03T11:41:32Z"))
+    #expect(merged[0].usedPercent == 13)
+    #expect(merged[0].resetsAt == Date.fromISO8601("2026-12-03T11:01:31Z"))
     #expect(merged[1].group == "Claude and GPT models")
-    #expect(merged[1].label == "7d")
-    #expect(merged[1].resetsAt == nil)
-    #expect(merged[2].group == "Gemini Models")
-    #expect(merged[2].label == "5h")
-    #expect(merged[2].usedPercent == 13)
-    #expect(merged[2].resetsAt == Date.fromISO8601("2026-12-03T11:01:31Z"))
+    #expect(merged[1].label == "5h")
+    #expect(merged[1].resetsAt == Date.fromISO8601("2026-12-03T11:41:32Z"))
+    #expect(merged[2].group == "Claude and GPT models")
+    #expect(merged[2].label == "7d")
+    #expect(merged[2].resetsAt == nil)
 }
 
 @Test func antigravityMergeDoesNotDuplicateExistingGeminiGroupOrOverwriteReset() throws {

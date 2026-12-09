@@ -827,8 +827,8 @@ struct AntigravityClient: UsageProviderClient {
         // Antigravity CLI bills against daily-cloudcode-pa. `retrieveUserQuotaSummary`
         // returns grouped 5h/7d buckets, but omits `resetTime` on untouched buckets
         // and may omit the "Gemini Models" group. `retrieveUserQuota` returns
-        // per-model 5h buckets with `resetTime` for both Claude and Gemini models,
-        // so merge it in best-effort to backfill reset times and missing groups.
+        // per-model buckets with `resetTime` but no window name, so merge it in
+        // best-effort to backfill reset times and missing groups.
         let headers = [
             "Authorization": "Bearer \(accessToken)",
             "Content-Type": "application/json",
@@ -885,12 +885,16 @@ struct AntigravityClient: UsageProviderClient {
         return Self.sortByGroup(windows)
     }
 
-    /// Merges per-model 5h buckets from `retrieveUserQuota` into the summary
-    /// windows: backfills missing `5h` `resetsAt` values on matching groups and
+    /// Merges per-model buckets from `retrieveUserQuota` into the summary
+    /// windows: backfills missing `resetsAt` values on matching group windows and
     /// appends any missing model family (such as "Gemini Models").
+    ///
+    /// A per-model bucket does not name its window, so the window comes from
+    /// the reset distance (see `label(forResetAt:now:)`).
     static func mergeModelQuota(
         _ quotaPayload: [String: Any],
-        into summaryWindows: [UsageWindow]
+        into summaryWindows: [UsageWindow],
+        now: Date = Date()
     ) -> [UsageWindow] {
         guard let buckets = quotaPayload["buckets"] as? [[String: Any]], !buckets.isEmpty else {
             return Self.sortByGroup(summaryWindows)
@@ -924,11 +928,11 @@ struct AntigravityClient: UsageProviderClient {
             uniqueKeysWithValues: byFamily.map { ($0.key.lowercased(), $0.value) })
 
         var merged = summaryWindows.map { window -> UsageWindow in
-            guard window.label == "5h",
-                  window.resetsAt == nil,
+            guard window.resetsAt == nil,
                   let group = window.group?.lowercased(),
                   let family = familyByLower[group],
-                  let resetsAt = family.resetsAt
+                  let resetsAt = family.resetsAt,
+                  Self.label(forResetAt: resetsAt, now: now) == window.label
             else { return window }
             return UsageWindow(
                 group: window.group,
@@ -944,11 +948,20 @@ struct AntigravityClient: UsageProviderClient {
             else { continue }
             merged.append(UsageWindow(
                 group: family,
-                label: "5h",
+                label: quota.resetsAt.map { Self.label(forResetAt: $0, now: now) }
+                    ?? Self.label(forWindow: nil),
                 usedFraction: quota.usedFraction,
                 resetsAt: quota.resetsAt))
         }
         return Self.sortByGroup(merged)
+    }
+
+    /// Names the window of a per-model bucket from its reset distance.
+    /// Each group has a 5-hour and a weekly window, and a 5-hour window cannot
+    /// reset more than 5 hours away. An untouched bucket resets at now plus the
+    /// full window, a few seconds past 5 hours, so allow one hour of slack.
+    static func label(forResetAt resetsAt: Date, now: Date) -> String {
+        resetsAt.timeIntervalSince(now) > 6 * 3600 ? "7d" : "5h"
     }
 
     private static func sortByGroup(_ windows: [UsageWindow]) -> [UsageWindow] {
